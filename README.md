@@ -1,0 +1,2 @@
+# KruchtenFinance
+financial-analyzer
