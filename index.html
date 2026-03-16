@@ -603,8 +603,8 @@
       <input type="text" id="ticker-input" placeholder="AAPL" maxlength="10"/>
     </div>
     <div class="input-group">
-      <label for="apikey-input">FMP API Key</label>
-      <input type="text" id="apikey-input" placeholder="Get free key at financialmodelingprep.com"/>
+      <label for="apikey-input">Finnhub API Key</label>
+      <input type="text" id="apikey-input" placeholder="Get free key at finnhub.io"/>
     </div>
     <button class="btn-analyze" id="analyze-btn" onclick="runAnalysis()">ANALYZE →</button>
   </div>
@@ -625,7 +625,7 @@
       <span class="tag">Peer Comparison</span>
     </div>
     <div class="fmp-note">
-      Powered by <a href="https://financialmodelingprep.com/developer/docs/" target="_blank">Financial Modeling Prep API</a>. Free API keys available — 250 req/day. No credit card required.
+      Powered by <a href="https://finnhub.io/register" target="_blank">Finnhub API</a>. Free API keys available — 60 requests/min. No credit card required.
     </div>
   </div>
 
@@ -688,7 +688,7 @@
 </main>
 
 <footer>
-  FinSight — Data via Financial Modeling Prep. For informational purposes only. Not financial advice.
+  FinSight — Data via Finnhub. For informational purposes only. Not financial advice.
 </footer>
 
 <script>
@@ -825,28 +825,87 @@ const safe = (v, fallback=null) => (v !== undefined && v !== null && !isNaN(v)) 
 const div  = (a, b) => (b && b !== 0) ? a/b : null;
 
 // ══════════════════════════════════════════
-//  API FETCH
+//  API FETCH — FINNHUB
 // ══════════════════════════════════════════
-const BASE = 'https://financialmodelingprep.com/api/v3';
+const BASE = 'https://finnhub.io/api/v1';
 let API_KEY = '';
 
-async function fmpGet(path) {
+async function finnhubGet(path) {
   const sep = path.includes('?') ? '&' : '?';
-  const url = `${BASE}${path}${sep}apikey=${API_KEY}`;
+  const url = `${BASE}${path}${sep}token=${API_KEY}`;
   const r = await fetch(url);
-  if (!r.ok) throw new Error(`API error ${r.status} for ${path}`);
-  return r.json();
+  if (!r.ok) throw new Error(`API error ${r.status}: ${r.statusText}`);
+  const data = await r.json();
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+
+// Look up a value from Finnhub's XBRL financials by concept name
+function xbrl(items, ...concepts) {
+  if (!Array.isArray(items)) return null;
+  for (const c of concepts) {
+    const found = items.find(i => i.concept === c);
+    if (found != null && found.value != null) return found.value;
+  }
+  return null;
+}
+
+// Parse the raw XBRL report into named fields
+function extractRaw(report, period) {
+  const ic = report?.ic ?? [];
+  const bs = report?.bs ?? [];
+  const cf = report?.cf ?? [];
+
+  const revenue     = xbrl(ic, 'Revenues','RevenueFromContractWithCustomerExcludingAssessedTax','SalesRevenueNet','RevenueFromContractWithCustomerIncludingAssessedTax','Revenues');
+  const netIncome   = xbrl(ic, 'NetIncomeLoss','NetIncome','ProfitLoss');
+  const cogs        = xbrl(ic, 'CostOfGoodsAndServicesSold','CostOfRevenue','CostOfGoodsSold');
+  const grossProfit = xbrl(ic, 'GrossProfit') ?? (revenue != null && cogs != null ? revenue - cogs : null);
+  const opIncome    = xbrl(ic, 'OperatingIncomeLoss','OperatingIncome');
+  const opExpenses  = xbrl(ic, 'OperatingExpenses','OperatingCostsAndExpenses');
+  const interest    = xbrl(ic, 'InterestExpense','InterestAndDebtExpense','InterestExpenseDebt');
+
+  const totalAssets        = xbrl(bs, 'Assets');
+  const currentAssets      = xbrl(bs, 'AssetsCurrent');
+  const cash               = xbrl(bs, 'CashAndCashEquivalentsAtCarryingValue','CashCashEquivalentsAndShortTermInvestments','Cash');
+  const inventory          = xbrl(bs, 'InventoryNet','Inventories','InventoryGross');
+  const receivables        = xbrl(bs, 'AccountsReceivableNetCurrent','ReceivablesNetCurrent','AccountsReceivableNet');
+  const currentLiabilities = xbrl(bs, 'LiabilitiesCurrent');
+  const totalLiabilities   = xbrl(bs, 'Liabilities');
+  const ltDebt             = xbrl(bs, 'LongTermDebtNoncurrent','LongTermDebt','LongTermDebtAndCapitalLeaseObligation');
+  const stDebt             = xbrl(bs, 'ShortTermBorrowings','DebtCurrent','ShortTermDebt');
+  const totalDebt          = (ltDebt != null || stDebt != null) ? (ltDebt ?? 0) + (stDebt ?? 0) : null;
+  const equity             = xbrl(bs, 'StockholdersEquity','StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest');
+
+  const opCF      = xbrl(cf, 'NetCashProvidedByUsedInOperatingActivities');
+  const capexRaw  = xbrl(cf, 'PaymentsToAcquirePropertyPlantAndEquipment','CapitalExpendituresIncurringObligation');
+  const capex     = capexRaw != null ? Math.abs(capexRaw) : null;
+  const freeCF    = opCF != null && capex != null ? opCF - capex : null;
+  const buybackRaw= xbrl(cf, 'PaymentsForRepurchaseOfCommonStock','PaymentsForRepurchaseOfEquity');
+  const buybacks  = buybackRaw != null ? Math.abs(buybackRaw) : null;
+  const issuance  = xbrl(cf, 'ProceedsFromIssuanceOfCommonStock','ProceedsFromIssuanceOfSharesUnderIncentiveAndShareBasedCompensationPlansIncludingStockOptions');
+  const da        = xbrl(cf, 'DepreciationDepletionAndAmortization','DepreciationAndAmortization','Depreciation');
+
+  return {
+    revenue, netIncome, cogs, grossProfit, opIncome, opExpenses, interest,
+    totalAssets, currentAssets, cash, inventory, receivables,
+    currentLiabilities, totalLiabilities, ltDebt, stDebt, totalDebt, equity,
+    opCF, capex, freeCF, buybacks, issuance, da, period: period ?? ''
+  };
 }
 
 async function fetchCompany(ticker) {
-  const [inc, bs, cf, profile, peers] = await Promise.all([
-    fmpGet(`/income-statement/${ticker}?limit=1`),
-    fmpGet(`/balance-sheet-statement/${ticker}?limit=1`),
-    fmpGet(`/cash-flow-statement/${ticker}?limit=1`),
-    fmpGet(`/profile/${ticker}`),
-    fmpGet(`/stock-peers?symbol=${ticker}`).catch(() => []),
+  const [profile, quote, metricsRes, financialsRes, peers] = await Promise.all([
+    finnhubGet(`/stock/profile2?symbol=${ticker}`),
+    finnhubGet(`/quote?symbol=${ticker}`),
+    finnhubGet(`/stock/metric?symbol=${ticker}&metric=all`),
+    finnhubGet(`/financials-reported?symbol=${ticker}&freq=annual&limit=1`),
+    finnhubGet(`/stock/peers?symbol=${ticker}`).catch(() => []),
   ]);
-  return { inc: inc[0], bs: bs[0], cf: cf[0], profile: profile[0], peers };
+  const m      = metricsRes?.metric ?? {};
+  const report = financialsRes?.data?.[0]?.report ?? {};
+  const period = financialsRes?.data?.[0]?.endDate ?? '';
+  const raw    = extractRaw(report, period);
+  return { profile, quote, m, raw, peers };
 }
 
 async function fetchPeerData(symbols) {
@@ -863,33 +922,31 @@ async function fetchPeerData(symbols) {
 // ══════════════════════════════════════════
 //  RATIO CALCULATOR
 // ══════════════════════════════════════════
-function calcRatios(inc, bs, cf, profile) {
+function calcRatios(raw, m) {
   const r = {};
+  const { revenue, netIncome, cogs, opIncome, interest,
+          totalAssets, currentAssets, cash, inventory, receivables,
+          currentLiabilities, totalLiabilities, totalDebt, equity } = raw;
   // Liquidity
-  r.currentRatio  = div(safe(bs?.totalCurrentAssets), safe(bs?.totalCurrentLiabilities));
-  r.quickRatio    = div(safe(bs?.totalCurrentAssets) - safe(bs?.inventory,0), safe(bs?.totalCurrentLiabilities));
-  r.cashRatio     = div(safe(bs?.cashAndCashEquivalents), safe(bs?.totalCurrentLiabilities));
+  r.currentRatio = div(currentAssets, currentLiabilities);
+  r.quickRatio   = div(currentAssets != null && inventory != null ? currentAssets - inventory : currentAssets, currentLiabilities);
+  r.cashRatio    = div(cash, currentLiabilities);
   // Leverage
-  const totalDebt = safe(bs?.totalDebt, safe(bs?.longTermDebt,0) + safe(bs?.shortTermDebt,0));
-  r.debtToEquity  = div(totalDebt, safe(bs?.totalStockholdersEquity));
-  r.debtRatio     = div(safe(bs?.totalLiabilities), safe(bs?.totalAssets));
-  const ebit      = safe(inc?.operatingIncome);
-  const interest  = Math.abs(safe(inc?.interestExpense, 0));
-  r.interestCoverage = interest > 0 ? div(ebit, interest) : null;
+  r.debtToEquity    = div(totalDebt, equity);
+  r.debtRatio       = div(totalLiabilities, totalAssets);
+  r.interestCoverage= interest && Math.abs(interest) > 0 ? div(opIncome, Math.abs(interest)) : null;
   // Efficiency
-  r.inventoryTurnover   = div(safe(inc?.costOfRevenue), safe(bs?.inventory));
-  r.receivablesTurnover = div(safe(inc?.revenue), safe(bs?.netReceivables));
-  r.assetTurnover       = div(safe(inc?.revenue), safe(bs?.totalAssets));
+  r.inventoryTurnover   = div(cogs, inventory);
+  r.receivablesTurnover = div(revenue, receivables);
+  r.assetTurnover       = div(revenue, totalAssets);
   // Profitability
-  r.netProfitMargin = div(safe(inc?.netIncome), safe(inc?.revenue));
-  r.roa = div(safe(inc?.netIncome), safe(bs?.totalAssets));
-  r.roe = div(safe(inc?.netIncome), safe(bs?.totalStockholdersEquity));
-  // Market
-  r.eps           = safe(inc?.eps);
-  r.peRatio       = safe(profile?.pe);
-  const mktCap    = safe(profile?.mktCap);
-  const bookValue = safe(bs?.totalStockholdersEquity);
-  r.marketToBook  = div(mktCap, bookValue);
+  r.netProfitMargin = div(netIncome, revenue);
+  r.roa             = div(netIncome, totalAssets);
+  r.roe             = div(netIncome, equity);
+  // Market (pre-calculated by Finnhub)
+  r.eps         = safe(m?.epsNormalizedAnnual);
+  r.peRatio     = safe(m?.peNormalizedAnnual) || safe(m?.peBasicExclExtraTTM);
+  r.marketToBook= safe(m?.priceToBookAnnual);
   return r;
 }
 
@@ -927,55 +984,54 @@ function metricCard(label, value, sub='') {
   </div>`;
 }
 
-function renderCompanyHeader(profile, inc) {
-  const change = safe(profile?.changes, 0);
-  const chgCls = change >= 0 ? 'pos' : 'neg';
-  const chgSign = change >= 0 ? '+' : '';
-  const logo = profile?.image
-    ? `<img src="${profile.image}" alt="" onerror="this.style.display='none';this.nextSibling.style.display='flex'"/><div class="logo-fallback" style="display:none">${(profile?.symbol||'?').slice(0,2)}</div>`
-    : `<div class="logo-fallback">${(profile?.symbol||'?').slice(0,2)}</div>`;
+function renderCompanyHeader(profile, quote, raw, m) {
+  const change    = safe(quote?.d, 0);
+  const changePct = safe(quote?.dp, 0);
+  const chgCls    = change >= 0 ? 'pos' : 'neg';
+  const chgSign   = change >= 0 ? '+' : '';
+  const mktCap    = (safe(m?.marketCapitalization) ?? safe(profile?.marketCapitalization) ?? 0) * 1e6;
+  const logo = profile?.logo
+    ? `<img src="${profile.logo}" alt="" onerror="this.style.display='none';this.nextSibling.style.display='flex'"/><div class="logo-fallback" style="display:none">${(profile?.ticker||'?').slice(0,2)}</div>`
+    : `<div class="logo-fallback">${(profile?.ticker||'?').slice(0,2)}</div>`;
 
   document.getElementById('company-header').innerHTML = `
     <div class="company-logo-box">${logo}</div>
     <div class="company-name-block">
-      <div class="company-ticker">${profile?.symbol ?? '—'}</div>
-      <div class="company-name">${profile?.companyName ?? '—'}</div>
+      <div class="company-ticker">${profile?.ticker ?? '—'}</div>
+      <div class="company-name">${profile?.name ?? '—'}</div>
       <div class="company-meta">
-        <span><strong>${profile?.sector ?? '—'}</strong> · ${profile?.industry ?? '—'}</span>
-        <span>Market Cap: <strong>${curr(safe(profile?.mktCap))}</strong></span>
-        <span>Exchange: <strong>${profile?.exchangeShortName ?? '—'}</strong></span>
-        <span>Period: <strong>${inc?.date ?? '—'}</strong></span>
+        <span><strong>${profile?.finnhubIndustry ?? '—'}</strong></span>
+        <span>Market Cap: <strong>${curr(mktCap)}</strong></span>
+        <span>Exchange: <strong>${profile?.exchange ?? '—'}</strong></span>
+        <span>Period: <strong>${raw?.period ?? '—'}</strong></span>
       </div>
     </div>
     <div class="company-price-block">
-      <div class="price-value">$${safe(profile?.price,'—')}</div>
-      <div class="price-change ${chgCls}">${chgSign}${change.toFixed(2)} (${chgSign}${safe(profile?.changesPercentage,0).toFixed(2)}%)</div>
+      <div class="price-value">$${safe(quote?.c, '—')}</div>
+      <div class="price-change ${chgCls}">${chgSign}${change.toFixed(2)} (${chgSign}${changePct.toFixed(2)}%)</div>
     </div>`;
 }
 
-function renderMetrics(inc, bs, cf) {
-  const grid = document.getElementById('metrics-grid');
-  const buyback   = cf ? Math.abs(safe(cf.commonStockRepurchased, 0)) : null;
-  const issuance  = cf ? safe(cf.commonStockIssued, 0) : null;
-  const freeCF    = cf ? safe(cf.freeCashFlow, safe(cf.operatingCashFlow,0) - safe(cf.capitalExpenditure,0)) : null;
-
+function renderMetrics(raw) {
+  const { revenue, netIncome, grossProfit, opIncome, opExpenses,
+          opCF, freeCF, totalDebt, cash, buybacks, issuance, da, capex, equity, period } = raw;
   const cards = [
-    ['Revenue',           curr(safe(inc?.revenue)),               inc?.date ?? ''],
-    ['Net Income',        curr(safe(inc?.netIncome)),              ''],
-    ['Gross Profit',      curr(safe(inc?.grossProfit)),            `Margin: ${pct(div(safe(inc?.grossProfit), safe(inc?.revenue)))}`],
-    ['Operating Income',  curr(safe(inc?.operatingIncome)),        `Margin: ${pct(div(safe(inc?.operatingIncome), safe(inc?.revenue)))}`],
-    ['OPEX',              curr(safe(inc?.operatingExpenses)),      ''],
-    ['Operating Cash Flow', curr(safe(cf?.operatingCashFlow)),    ''],
-    ['Free Cash Flow',    curr(freeCF),                           ''],
-    ['Total Debt',        curr(safe(bs?.totalDebt)),              ''],
-    ['Cash & Equivalents',curr(safe(bs?.cashAndCashEquivalents)), ''],
-    ['Share Buybacks',    curr(buyback),                          'Repurchases'],
-    ['Stock Issuance',    curr(issuance),                         'New shares issued'],
-    ['D&A',               curr(safe(cf?.depreciationAndAmortization)), ''],
-    ['CapEx',             curr(Math.abs(safe(cf?.capitalExpenditure,0))), ''],
-    ['Total Equity',      curr(safe(bs?.totalStockholdersEquity)), ''],
+    ['Revenue',             curr(revenue),        period],
+    ['Net Income',          curr(netIncome),       ''],
+    ['Gross Profit',        curr(grossProfit),     `Margin: ${pct(div(grossProfit, revenue))}`],
+    ['Operating Income',    curr(opIncome),        `Margin: ${pct(div(opIncome, revenue))}`],
+    ['OPEX',                curr(opExpenses),      ''],
+    ['Operating Cash Flow', curr(opCF),            ''],
+    ['Free Cash Flow',      curr(freeCF),          ''],
+    ['Total Debt',          curr(totalDebt),       ''],
+    ['Cash & Equivalents',  curr(cash),            ''],
+    ['Share Buybacks',      curr(buybacks),        'Repurchases'],
+    ['Stock Issuance',      curr(issuance),        'New shares issued'],
+    ['D&A',                 curr(da),              ''],
+    ['CapEx',               curr(capex),           ''],
+    ['Total Equity',        curr(equity),          ''],
   ];
-  grid.innerHTML = cards.map(([l,v,s]) => metricCard(l,v,s)).join('');
+  document.getElementById('metrics-grid').innerHTML = cards.map(([l,v,s]) => metricCard(l,v,s)).join('');
 }
 
 // ══════════════════════════════════════════
@@ -1141,22 +1197,30 @@ function renderRatios(ratios) {
 }
 
 function renderPeers(mainTicker, mainData, peersData) {
+  const toEntity = (d, sym, primary) => ({
+    sym, primary,
+    name:   d.profile?.name ?? sym,
+    mktCap: (safe(d.m?.marketCapitalization) ?? safe(d.profile?.marketCapitalization) ?? 0) * 1e6,
+    raw:    d.raw,
+    pe:     safe(d.m?.peNormalizedAnnual) || safe(d.m?.peBasicExclExtraTTM),
+    pb:     safe(d.m?.priceToBookAnnual),
+  });
+
   const allEntities = [
-    { sym: mainTicker, inc: mainData.inc, bs: mainData.bs, cf: mainData.cf, profile: mainData.profile, primary: true },
-    ...peersData.map(p => ({ sym: p.sym, inc: p.inc, bs: p.bs, cf: p.cf, profile: p.profile, primary: false }))
+    toEntity(mainData, mainTicker, true),
+    ...peersData.map(p => toEntity(p, p.sym, false))
   ];
 
   const cols = [
-    { label: 'Company',          fn: e => (e.profile?.companyName ?? e.sym).slice(0,22), align:'left' },
-    { label: 'Mkt Cap',          fn: e => curr(safe(e.profile?.mktCap)) },
-    { label: 'Rev',              fn: e => curr(safe(e.inc?.revenue)) },
-    { label: 'Net Margin',       fn: e => pct(div(safe(e.inc?.netIncome), safe(e.inc?.revenue))) },
-    { label: 'ROE',              fn: e => pct(div(safe(e.inc?.netIncome), safe(e.bs?.totalStockholdersEquity))) },
-    { label: 'D/E',              fn: e => fmt2(div(safe(e.bs?.totalDebt), safe(e.bs?.totalStockholdersEquity)))+'x' },
-    { label: 'Curr Ratio',       fn: e => fmt2(div(safe(e.bs?.totalCurrentAssets), safe(e.bs?.totalCurrentLiabilities)))+'x' },
-    { label: 'P/E',              fn: e => { const v=safe(e.profile?.pe); return v&&v>0?fmt1(v)+'x':'N/A'; } },
-    { label: 'P/B',              fn: e => fmt2(div(safe(e.profile?.mktCap), safe(e.bs?.totalStockholdersEquity)))+'x' },
-    { label: 'Net Profit Mgn',   fn: e => pct(div(safe(e.inc?.netIncome), safe(e.inc?.revenue))) },
+    { label: 'Company',    fn: e => e.name.slice(0,24) },
+    { label: 'Mkt Cap',    fn: e => curr(e.mktCap) },
+    { label: 'Revenue',    fn: e => curr(e.raw?.revenue) },
+    { label: 'Net Margin', fn: e => pct(div(e.raw?.netIncome, e.raw?.revenue)) },
+    { label: 'ROE',        fn: e => pct(div(e.raw?.netIncome, e.raw?.equity)) },
+    { label: 'D/E',        fn: e => { const v=div(e.raw?.totalDebt, e.raw?.equity); return v!=null?fmt2(v)+'x':'N/A'; } },
+    { label: 'Curr Ratio', fn: e => { const v=div(e.raw?.currentAssets, e.raw?.currentLiabilities); return v!=null?fmt2(v)+'x':'N/A'; } },
+    { label: 'P/E',        fn: e => { const v=e.pe; return v&&v>0?fmt1(v)+'x':'N/A'; } },
+    { label: 'P/B',        fn: e => { const v=e.pb; return v&&v>0?fmt2(v)+'x':'N/A'; } },
   ];
 
   const thead = `<thead><tr>${cols.map(c=>`<th>${c.label}</th>`).join('')}</tr></thead>`;
@@ -1176,29 +1240,26 @@ async function runAnalysis() {
   API_KEY = document.getElementById('apikey-input').value.trim();
 
   if (!ticker) { showError('Please enter a stock ticker symbol.'); return; }
-  if (!API_KEY) { showError('Please enter your FMP API key. Get one free at financialmodelingprep.com'); return; }
+  if (!API_KEY) { showError('Please enter your Finnhub API key. Get one free at finnhub.io'); return; }
 
   setState('loading');
   setLoadingText('Fetching financial statements…');
 
   try {
     const data = await fetchCompany(ticker);
-    if (!data.inc || !data.profile) throw new Error(`No data found for "${ticker}". Check the ticker symbol.`);
+    if (!data.profile?.name) throw new Error(`No data found for "${ticker}". Check the ticker symbol and make sure it is a US-listed stock.`);
 
     setLoadingText('Calculating ratios…');
-    const ratios = calcRatios(data.inc, data.bs, data.cf, data.profile);
+    const ratios = calcRatios(data.raw, data.m);
 
     setLoadingText('Loading peer companies…');
-    let peerSymbols = [];
-    if (data.peers?.peersList) peerSymbols = data.peers.peersList.slice(0,3);
-    else if (Array.isArray(data.peers)) {
-      const arr = data.peers[0]?.peersList ?? data.peers;
-      peerSymbols = arr.slice(0,3);
-    }
+    const peerSymbols = Array.isArray(data.peers)
+      ? data.peers.filter(s => s !== ticker).slice(0, 3)
+      : [];
     const peersData = peerSymbols.length > 0 ? await fetchPeerData(peerSymbols) : [];
 
-    renderCompanyHeader(data.profile, data.inc);
-    renderMetrics(data.inc, data.bs, data.cf);
+    renderCompanyHeader(data.profile, data.quote, data.raw, data.m);
+    renderMetrics(data.raw);
     const healthScore = calcHealthScore(ratios);
     renderHealthScore(healthScore);
     renderRatios(ratios);
